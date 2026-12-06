@@ -1,0 +1,209 @@
+name: Release Go module tag
+
+# Publishes a Go module version by creating one immutable, annotated tag
+# on an already-verified commit of main. Nothing is built or uploaded:
+# Go users resolve the module from this repository through the Go proxy.
+#
+# Guards:
+# - Manual dispatch only, and only by the Originchain-ops release identity.
+# - The tag job runs in the `go-release` environment. Configure required
+#   reviewers and restrict deployment branches to main before first use.
+# - Refuses a tag that already exists. Published tags are never moved.
+#
+# This workflow is not release authorization. Run it only after the
+# publishing hold in SDK-PUBLISHING.md has been lifted for this version.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ci_run_id:
+        description: "ID of the successful CI run on main for this commit"
+        required: true
+        type: string
+      source_sha:
+        description: "Full 40-character commit SHA to tag"
+        required: true
+        type: string
+      tag:
+        description: "Tag to create, e.g. v1.0.0-rc.1"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-go
+  cancel-in-progress: false
+
+env:
+  MODULE: github.com/originchaindb/originchaindb-go
+
+jobs:
+  verify:
+    name: Verify the approved commit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+      attestations: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      CI_RUN: ${{ inputs.ci_run_id }}
+      SOURCE_SHA: ${{ inputs.source_sha }}
+      TAG: ${{ inputs.tag }}
+    steps:
+      - name: Check inputs and release identity
+        run: |
+          set -euo pipefail
+          [ "$GITHUB_ACTOR" = "Originchain-ops" ] || { echo "Only Originchain-ops may dispatch releases (got $GITHUB_ACTOR)"; exit 1; }
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "source_sha must be a full 40-character SHA"; exit 1; }
+          [[ "$CI_RUN" =~ ^[0-9]+$ ]] || { echo "ci_run_id must be numeric"; exit 1; }
+          [[ "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?$ ]] || { echo "tag must look like v1.2.3 or v1.2.3-rc.1"; exit 1; }
+          major="${TAG#v}"; major="${major%%.*}"
+          if [ "$major" -ge 2 ]; then
+            echo "A v$major tag needs a /v$major module path; this module is $MODULE"; exit 1
+          fi
+
+      - name: Check the CI run identity
+        run: |
+          set -euo pipefail
+          gh run view "$CI_RUN" --repo "$GITHUB_REPOSITORY" \
+            --json headSha,headBranch,event,status,conclusion,workflowName > run.json
+          python3 - <<'PY'
+          import json, os, sys
+          run = json.load(open("run.json"))
+          want = {"headSha": os.environ["SOURCE_SHA"], "headBranch": "main", "event": "push",
+                  "status": "completed", "conclusion": "success", "workflowName": "CI"}
+          bad = {k: {"found": run.get(k), "expected": v} for k, v in want.items() if run.get(k) != v}
+          if bad:
+              sys.exit(f"CI run does not match this release: {json.dumps(bad)}")
+          print("CI run matches source commit and succeeded on main")
+          PY
+
+      - name: Check the commit is on main and the tag is unused
+        run: |
+          set -euo pipefail
+          status=$(gh api "repos/$GITHUB_REPOSITORY/compare/$SOURCE_SHA...main" --jq .status)
+          case "$status" in identical|ahead) ;; *) echo "$SOURCE_SHA is not on main (compare status: $status)"; exit 1 ;; esac
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" >/dev/null 2>&1; then
+            echo "Tag $TAG already exists. Published tags are immutable; choose a new version."; exit 1
+          fi
+
+      - name: Download the verified build
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0
+        with:
+          name: sdk-verified-build
+          path: release-files
+          run-id: ${{ inputs.ci_run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Check manifest and signed provenance
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, json, os, sys
+          from pathlib import Path
+          root = Path("release-files")
+          m = json.loads((root / "build.json").read_text())
+          errors = []
+          for key, env in (("source_repository", "GITHUB_REPOSITORY"), ("source_commit", "SOURCE_SHA"), ("workflow_run", "CI_RUN")):
+              if str(m.get(key)) != os.environ[env]:
+                  errors.append(f"manifest {key} is {m.get(key)!r}")
+          listed = {a["name"]: a for a in m.get("artifacts", [])}
+          present = {p.name for p in root.iterdir() if p.is_file() and p.name != "build.json"}
+          if not present or set(listed) != present:
+              errors.append(f"files {sorted(present)} differ from manifest {sorted(listed)}")
+          for name in sorted(present & set(listed)):
+              data = (root / name).read_bytes()
+              if hashlib.sha256(data).hexdigest() != listed[name]["sha256"] or len(data) != listed[name]["bytes"]:
+                  errors.append(f"{name} hash or size does not match the manifest")
+          if errors:
+              sys.exit("Verified build rejected:\n- " + "\n- ".join(errors))
+          print("Manifest and hashes match")
+          PY
+          for file in release-files/*; do
+            [ "$(basename "$file")" = build.json ] && continue
+            gh attestation verify "$file" --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/ci.yml" \
+              --source-digest "$SOURCE_SHA" --source-ref refs/heads/main
+          done
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ inputs.source_sha }}
+          persist-credentials: false
+
+      - name: Check the module path at that commit
+        run: |
+          set -euo pipefail
+          found=$(awk '$1 == "module" { print $2; exit }' go.mod)
+          [ "$found" = "$MODULE" ] || { echo "go.mod declares $found, expected $MODULE"; exit 1; }
+
+  tag:
+    name: Create the release tag
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment:
+      name: go-release
+      url: https://pkg.go.dev/${{ env.MODULE }}@${{ inputs.tag }}
+    permissions:
+      contents: write
+    env:
+      SOURCE_SHA: ${{ inputs.source_sha }}
+      TAG: ${{ inputs.tag }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ inputs.source_sha }}
+      - name: Create and push the annotated tag
+        run: |
+          set -euo pipefail
+          [ "$(git rev-parse HEAD)" = "$SOURCE_SHA" ] || { echo "Checkout is not $SOURCE_SHA"; exit 1; }
+          if git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null; then
+            echo "Tag $TAG appeared since verification; stopping."; exit 1
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$TAG" "$SOURCE_SHA" -m "OriginChainDB Go ${TAG#v}"
+          git push origin "refs/tags/$TAG"
+          remote=$(git ls-remote origin "refs/tags/$TAG^{}" | cut -f1)
+          [ "$remote" = "$SOURCE_SHA" ] || { echo "Remote tag resolves to $remote, expected $SOURCE_SHA"; exit 1; }
+          echo "Tag $TAG now points to $SOURCE_SHA"
+
+  check-proxy:
+    name: Resolve the version through the Go proxy
+    needs: tag
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      SOURCE_SHA: ${{ inputs.source_sha }}
+      TAG: ${{ inputs.tag }}
+      GOPROXY: https://proxy.golang.org
+      GOSUMDB: sum.golang.org
+      GOFLAGS: -mod=mod
+    steps:
+      - name: Fetch the module into a fresh module
+        run: |
+          set -euo pipefail
+          mkdir consumer && cd consumer
+          go mod init example.com/release-check
+          for attempt in 1 2 3 4 5 6; do
+            if go get "$MODULE@$TAG"; then break; fi
+            [ "$attempt" = 6 ] && { echo "The Go proxy did not resolve $MODULE@$TAG"; exit 1; }
+            sleep 30
+          done
+          go mod download -json "$MODULE@$TAG" > info.json
+          python3 - <<'PY'
+          import json, os, sys
+          info = json.load(open("info.json"))
+          if info.get("Version") != os.environ["TAG"]:
+              sys.exit(f"Resolved version {info.get('Version')}, expected {os.environ['TAG']}")
+          origin = (info.get("Origin") or {}).get("Hash")
+          if origin and origin != os.environ["SOURCE_SHA"]:
+              sys.exit(f"Proxy origin commit {origin} differs from {os.environ['SOURCE_SHA']}")
+          print(f"Resolved {info['Path']}@{info['Version']} (origin {origin or 'not reported'}), sum {info.get('Sum')}")
+          PY
+          go list -m "$MODULE"
