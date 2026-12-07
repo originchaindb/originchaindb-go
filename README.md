@@ -8,9 +8,8 @@ for these operations, with native Go types and conventions.
 
 **Requirements:** Go 1.23+. **Package:** `github.com/originchaindb/originchaindb-go`.
 
-> This README describes the **1.0.0-rc.1 source candidate**. It has not been
-> published to package registries. Follow the source installation below; an older
-> registry package may expose a different API.
+> **1.0.0-rc.1** is a release candidate, published as the module version
+> [`v1.0.0-rc.1`](https://pkg.go.dev/github.com/originchaindb/originchaindb-go@v1.0.0-rc.1).
 
 [Install](#installation) | [Connect](#connect-and-run-your-first-query) |
 [Examples](#product-catalog-example) | [Results](#understanding-sql-results) |
@@ -18,16 +17,16 @@ for these operations, with native Go types and conventions.
 
 ## Installation
 
-From your application's Go module, install the verified source revision:
+From your application's Go module, add the release candidate:
 
 ```sh
-go get github.com/originchaindb/originchaindb-go@dde36c7021e687ce6852a63554ffcbdb1983fa7c
+go get github.com/originchaindb/originchaindb-go@v1.0.0-rc.1
 ```
 
 For a new application, first create a directory and run `go mod init example.com/myapp`.
 The SDK uses Go's standard library and adds no third-party runtime dependencies.
 
-Pin a reviewed source commit in your application or build process. See the
+`go.mod` and `go.sum` record the exact version and checksum; commit both. See the
 [changelog](CHANGELOG.md) before updating.
 
 ## Connect and run your first query
